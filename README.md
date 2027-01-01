@@ -1,6 +1,6 @@
 # 💫 eepyUB-plugins
 
-Optional plugins for **[eepyUB](https://github.com/WollyDev24/eepyUB)**. Browse them with one-click copy buttons on the **[Plugins Directory](https://wolly.is-a.dev/eepyub/plugins.html)**.
+Optional plugins for **[eepyUB](https://github.com/WollyDev24/eepyUB)**. Browse them with one-click copy buttons on the **[Plugins Directory](https://wolly.is-a.dev/eepyub/plugins)**.
 
 ## Install (No Restart Needed)
 
