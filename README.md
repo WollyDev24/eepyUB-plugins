@@ -40,3 +40,7 @@ cp moon.py ~/UserBotTG/plugins/
 | `quote_image.py` | `.q [text]` (reply), `.quotes [search]` | `pillow` (included in eepyUB) | Render & save dark split-panel quote cards with an interactive button gallery |
 
 > **Note:** Plugins using `agy` (`ai.py`, `moon.py`, `plugin.py`) require the Antigravity CLI installed and authenticated on the host running `eepyUB`.
+
+## License
+
+Licensed under the [MIT License](LICENSE).
