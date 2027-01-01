@@ -1,15 +1,46 @@
 import hashlib
+import html
 import io
+import json
+import logging
+import math
 import os
 import random
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Tuple
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
-from pyrogram import Client
-from pyrogram.errors import RPCError
-from pyrogram.types import Message, ReplyParameters
+from pyrogram import Client, enums
+from pyrogram.errors import MessageNotModified, RPCError
+from pyrogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InlineQuery,
+    InlineQueryResultArticle,
+    InputTextMessageContent,
+    LinkPreviewOptions,
+    Message,
+    ReplyParameters,
+)
 
+from .inline import callback_query, inline_query, is_helper_enabled, send_inline
 from .registry import command
+
+logger = logging.getLogger("userbot.quote_image")
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+QUOTES_DIR = BASE_DIR / "quotes_data"
+INDEX_FILE = QUOTES_DIR / "index.json"
+PAGE_SIZE = 5
+_MAX_SESSIONS = 50
+_NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
+
+_user_client: Client | None = None
+_menu_sessions: dict[str, dict] = {}
 
 CANVAS_WIDTH = 1200
 CANVAS_HEIGHT = 540
@@ -245,11 +276,205 @@ def _extract_author(replied: Message) -> tuple[object | None, str, str | None]:
     return author, name, username
 
 
+def _load_quotes() -> list[dict]:
+    if not INDEX_FILE.exists():
+        return []
+    try:
+        data = json.loads(INDEX_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def _save_index(entries: list[dict]) -> None:
+    QUOTES_DIR.mkdir(parents=True, exist_ok=True)
+    tmp_path = INDEX_FILE.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(entries, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp_path.replace(INDEX_FILE)
+
+
+def _save_quote_entry(
+    png_bytes: bytes,
+    quote: str,
+    author: str,
+    username: str | None,
+) -> dict:
+    QUOTES_DIR.mkdir(parents=True, exist_ok=True)
+    qid = uuid.uuid4().hex[:8]
+    filename = f"{qid}.png"
+    (QUOTES_DIR / filename).write_bytes(png_bytes)
+    entry = {
+        "id": qid,
+        "quote": quote,
+        "author": author,
+        "username": username,
+        "ts": int(time.time()),
+        "file": filename,
+    }
+    entries = _load_quotes()
+    entries.insert(0, entry)
+    _save_index(entries)
+    return entry
+
+
+def _delete_quote_entry(qid: str) -> bool:
+    entries = _load_quotes()
+    new_entries: list[dict] = []
+    removed: dict | None = None
+    for entry in entries:
+        if entry.get("id") == qid and removed is None:
+            removed = entry
+        else:
+            new_entries.append(entry)
+    if removed is None:
+        return False
+    _save_index(new_entries)
+    filename = removed.get("file")
+    if filename:
+        try:
+            (QUOTES_DIR / filename).unlink(missing_ok=True)
+        except OSError:
+            pass
+    return True
+
+
+def _filter_quotes(entries: list[dict], query: str) -> list[dict]:
+    if not query:
+        return entries
+    needle = query.lower()
+    return [
+        e
+        for e in entries
+        if needle in (e.get("quote") or "").lower()
+        or needle in (e.get("author") or "").lower()
+        or needle in (e.get("username") or "").lower()
+    ]
+
+
+def _truncate(text: str, limit: int) -> str:
+    clean = " ".join(text.split())
+    if len(clean) <= limit:
+        return clean
+    return clean[: max(1, limit - 1)].rstrip() + "…"
+
+
+def _new_session(chat_id: int, query: str) -> str:
+    sid = uuid.uuid4().hex[:6]
+    _menu_sessions[sid] = {"chat_id": chat_id, "query": query, "page": 1}
+    while len(_menu_sessions) > _MAX_SESSIONS:
+        oldest = next(iter(_menu_sessions))
+        del _menu_sessions[oldest]
+    return sid
+
+
+def _render_list(sid: str, page: int, query: str) -> tuple[str, InlineKeyboardMarkup]:
+    entries = _filter_quotes(_load_quotes(), query)
+    total = len(entries)
+    total_pages = max(1, math.ceil(total / PAGE_SIZE))
+    page = max(1, min(page, total_pages))
+
+    if sid in _menu_sessions:
+        _menu_sessions[sid]["page"] = page
+
+    header = f"🖼️ <code>Quotes</code> Gallery — Page {page}/{total_pages} ({total} saved)"
+    if query:
+        header += f"\nSearch: <b>{html.escape(query)}</b>"
+
+    if not entries:
+        empty_msg = (
+            f"<i>No quotes matching \"{html.escape(query)}\".</i>"
+            if query
+            else "<i>No saved quotes yet. Reply to a message with .q to save one!</i>"
+        )
+        text = f"{header}\n\n{empty_msg}"
+        markup = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("✖️ Close", callback_data="qt:x")]]
+        )
+        return text, markup
+
+    start = (page - 1) * PAGE_SIZE
+    page_items = entries[start : start + PAGE_SIZE]
+
+    lines = []
+    rows: list[list[InlineKeyboardButton]] = []
+    for idx, entry in enumerate(page_items, start=start + 1):
+        snippet = _truncate(entry.get("quote", ""), 42)
+        author = entry.get("author") or "Unknown"
+        lines.append(
+            f"{idx}. \"{html.escape(snippet)}\" — <b>{html.escape(author)}</b>"
+        )
+        btn_label = f"💬 {_truncate(entry.get('quote', ''), 24)} — {_truncate(author, 14)}"
+        rows.append(
+            [InlineKeyboardButton(btn_label, callback_data=f"qt:v:{sid}:{entry['id']}")]
+        )
+
+    if total_pages > 1:
+        prev_page = ((page - 2) % total_pages) + 1
+        next_page = (page % total_pages) + 1
+        rows.append(
+            [
+                InlineKeyboardButton("◀️", callback_data=f"qt:l:{sid}:{prev_page}"),
+                InlineKeyboardButton(f"{page}/{total_pages}", callback_data="qt:noop"),
+                InlineKeyboardButton("▶️", callback_data=f"qt:l:{sid}:{next_page}"),
+                InlineKeyboardButton("✖️", callback_data="qt:x"),
+            ]
+        )
+    else:
+        rows.append([InlineKeyboardButton("✖️ Close", callback_data="qt:x")])
+
+    text = f"{header}\n\n<blockquote>" + "\n".join(lines) + "</blockquote>"
+    return text, InlineKeyboardMarkup(rows)
+
+
+def _render_detail(sid: str, qid: str) -> tuple[str, InlineKeyboardMarkup] | None:
+    entry = next((e for e in _load_quotes() if e.get("id") == qid), None)
+    if entry is None:
+        return None
+
+    quote_esc = html.escape(entry.get("quote") or "")
+    author_esc = html.escape(entry.get("author") or "Unknown")
+    username = entry.get("username")
+    attr = f"— <b>{author_esc}</b>"
+    if username:
+        attr += f" (@{html.escape(username.lstrip('@'))})"
+
+    ts = entry.get("ts")
+    if isinstance(ts, (int, float)):
+        date_str = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    else:
+        date_str = "Unknown date"
+
+    back_page = _menu_sessions.get(sid, {}).get("page", 1)
+    text = "\n".join(
+        [
+            "🖼️ <code>Quote</code>",
+            "",
+            f"<blockquote>{quote_esc}</blockquote>",
+            "",
+            attr,
+            f"<i>Saved {date_str}</i>",
+        ]
+    )
+    markup = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("📤 Send Image", callback_data=f"qt:s:{sid}:{qid}"),
+                InlineKeyboardButton("🗑️ Delete", callback_data=f"qt:d:{sid}:{qid}"),
+            ],
+            [
+                InlineKeyboardButton("⬅️ Back", callback_data=f"qt:l:{sid}:{back_page}"),
+                InlineKeyboardButton("✖️ Close", callback_data="qt:x"),
+            ],
+        ]
+    )
+    return text, markup
+
+
 @command(
     name="q",
     pattern=r"^\.\s*q(?:\s+(.+))?$",
     usage="reply .q [text]",
-    description="Create a quote image from the replied message.",
+    description="Create & save a quote image from the replied message.",
 )
 async def quote_image_handler(client: Client, message: Message) -> None:
     replied = message.reply_to_message
@@ -280,6 +505,13 @@ async def quote_image_handler(client: Client, message: Message) -> None:
     image_buf = _render_quote_image(quote_text, author_name, username, avatar_bytes)
 
     try:
+        _save_quote_entry(image_buf.getvalue(), quote_text, author_name, username)
+    except Exception as exc:
+        logger.warning("Failed to save quote image to %s: %s", QUOTES_DIR, exc)
+
+    image_buf.seek(0)
+
+    try:
         await client.send_photo(
             chat_id=message.chat.id,
             photo=image_buf,
@@ -288,3 +520,178 @@ async def quote_image_handler(client: Client, message: Message) -> None:
         await message.delete()
     except RPCError as exc:
         await message.edit_text(f"**Quote failed:** `{exc}`")
+
+
+@command(
+    name="quotes",
+    pattern=r"^\.\s*quotes(?:\s+(.+))?$",
+    usage=".quotes [search]",
+    description="Browse, send, or delete saved quote images.",
+)
+async def quotes_menu_handler(client: Client, message: Message) -> None:
+    global _user_client
+    _user_client = client
+
+    raw_query = message.matches[0].group(1) if message.matches else None
+    query = (raw_query or "").strip()
+    sid = _new_session(message.chat.id, query)
+
+    if is_helper_enabled():
+        ok = await send_inline(
+            client,
+            message.chat.id,
+            f"qt:open:{sid}",
+            reply_to=message.reply_to_message_id,
+        )
+        if ok:
+            await message.delete()
+            return
+
+    text, _ = _render_list(sid, 1, query)
+    await message.edit_text(
+        text,
+        parse_mode=enums.ParseMode.HTML,
+        link_preview_options=_NO_PREVIEW,
+    )
+
+
+@inline_query(r"^qt:open:([0-9a-f]+)$")
+async def quotes_inline_handler(client: Client, query: InlineQuery) -> None:
+    sid = query.matches[0].group(1)
+    session = _menu_sessions.get(sid, {})
+    search = session.get("query", "")
+    text, markup = _render_list(sid, 1, search)
+
+    await query.answer(
+        results=[
+            InlineQueryResultArticle(
+                id=f"qt-{sid}",
+                title="Quotes Gallery",
+                description="Browse saved quote images",
+                input_message_content=InputTextMessageContent(
+                    text,
+                    parse_mode=enums.ParseMode.HTML,
+                    link_preview_options=_NO_PREVIEW,
+                ),
+                reply_markup=markup,
+            )
+        ],
+        cache_time=0,
+        is_personal=True,
+    )
+
+
+@callback_query(r"^qt:(.+)$")
+async def quotes_callback_handler(client: Client, cb: CallbackQuery) -> None:
+    payload = cb.matches[0].group(1)
+    parts = payload.split(":")
+    action = parts[0]
+
+    if action == "noop":
+        await cb.answer()
+        return
+
+    if action == "x":
+        try:
+            await cb.edit_message_text(
+                "🖼️ <code>Quotes</code> Gallery closed.",
+                parse_mode=enums.ParseMode.HTML,
+                reply_markup=None,
+            )
+        except MessageNotModified:
+            pass
+        await cb.answer()
+        return
+
+    if action == "l" and len(parts) == 3:
+        sid = parts[1]
+        try:
+            page = int(parts[2])
+        except ValueError:
+            page = 1
+        search = _menu_sessions.get(sid, {}).get("query", "")
+        text, markup = _render_list(sid, page, search)
+        try:
+            await cb.edit_message_text(
+                text,
+                parse_mode=enums.ParseMode.HTML,
+                link_preview_options=_NO_PREVIEW,
+                reply_markup=markup,
+            )
+        except MessageNotModified:
+            pass
+        await cb.answer()
+        return
+
+    if action == "v" and len(parts) == 3:
+        sid, qid = parts[1], parts[2]
+        detail = _render_detail(sid, qid)
+        if detail is None:
+            search = _menu_sessions.get(sid, {}).get("query", "")
+            page = _menu_sessions.get(sid, {}).get("page", 1)
+            text, markup = _render_list(sid, page, search)
+            try:
+                await cb.edit_message_text(
+                    text,
+                    parse_mode=enums.ParseMode.HTML,
+                    link_preview_options=_NO_PREVIEW,
+                    reply_markup=markup,
+                )
+            except MessageNotModified:
+                pass
+            await cb.answer("Quote not found.", show_alert=True)
+            return
+        text, markup = detail
+        try:
+            await cb.edit_message_text(
+                text,
+                parse_mode=enums.ParseMode.HTML,
+                link_preview_options=_NO_PREVIEW,
+                reply_markup=markup,
+            )
+        except MessageNotModified:
+            pass
+        await cb.answer()
+        return
+
+    if action == "s" and len(parts) == 3:
+        sid, qid = parts[1], parts[2]
+        session = _menu_sessions.get(sid)
+        if not session or _user_client is None:
+            await cb.answer("Menu expired after restart — run .quotes again.", show_alert=True)
+            return
+        entry = next((e for e in _load_quotes() if e.get("id") == qid), None)
+        if entry is None:
+            await cb.answer("Quote not found.", show_alert=True)
+            return
+        img_path = QUOTES_DIR / (entry.get("file") or "")
+        if not img_path.is_file():
+            await cb.answer("Image file missing on server.", show_alert=True)
+            return
+        try:
+            await _user_client.send_photo(chat_id=session["chat_id"], photo=str(img_path))
+            await cb.answer("Sent!")
+        except RPCError as exc:
+            await cb.answer(f"Send failed: {exc}", show_alert=True)
+        return
+
+    if action == "d" and len(parts) == 3:
+        sid, qid = parts[1], parts[2]
+        deleted = _delete_quote_entry(qid)
+        session = _menu_sessions.get(sid, {})
+        search = session.get("query", "")
+        page = session.get("page", 1)
+        text, markup = _render_list(sid, page, search)
+        try:
+            await cb.edit_message_text(
+                text,
+                parse_mode=enums.ParseMode.HTML,
+                link_preview_options=_NO_PREVIEW,
+                reply_markup=markup,
+            )
+        except MessageNotModified:
+            pass
+        await cb.answer("Deleted." if deleted else "Quote not found.")
+        return
+
+    await cb.answer()
