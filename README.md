@@ -36,6 +36,7 @@ cp moon.py ~/UserBotTG/plugins/
 | `fun.py` | `.bonk`, `.hug`, `.sleep`, `.slap`, `.pat`, `.poke`, `.boop`, `.yeet`, `.highfive`, `.shrug` | None | Social/fun action commands (supports replies & names) |
 | `listenbrainz.py` | `.lbset <user>`, `.np [user]`, `.lbrecent [user] [n]` | `pillow` (included in eepyUB) | ListenBrainz now playing card with 430×430 cover art, `#genre` tags & play count |
 | `moon.py` | `.moon [query]`, `.port <module\|url>` | `agy` CLI | Browse & safely port modules from `The-MoonTg-project/custom_modules` to Kurigram |
-| `plugin.py` | `.plugin <description>` | `agy` CLI | Generate, validate, and deploy new plugins directly from Telegram |
+| `plugin.py` | `.plugin <description>` | `agy` CLI | Generate, validate, and deploy new plugins directly from Telegram (supports reference images) |
+| `quote_image.py` | `.q [text]` (reply) | `pillow` (included in eepyUB) | Render a dark split-panel quote card with the author's faded avatar, starfield & attribution |
 
 > **Note:** Plugins using `agy` (`ai.py`, `moon.py`, `plugin.py`) require the Antigravity CLI installed and authenticated on the host running `eepyUB`.
