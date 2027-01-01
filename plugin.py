@@ -67,9 +67,46 @@ def _build_env() -> dict[str, str]:
     return env
 
 
-def _build_prompt(request: str) -> str:
+def _has_image(msg: Message | None) -> bool:
+    if msg is None:
+        return False
+    if msg.photo is not None:
+        return True
+    if msg.document is not None:
+        mime = (msg.document.mime_type or "").lower()
+        return mime.startswith("image/")
+    return False
+
+
+def _image_ext(msg: Message) -> str:
+    if msg.photo is not None:
+        return ".jpg"
+    if msg.document is not None:
+        file_name = (msg.document.file_name or "").lower()
+        suffix = Path(file_name).suffix
+        if suffix in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"):
+            return suffix
+        mime = (msg.document.mime_type or "").lower()
+        if "png" in mime:
+            return ".png"
+        if "webp" in mime:
+            return ".webp"
+        if "gif" in mime:
+            return ".gif"
+    return ".jpg"
+
+
+def _build_prompt(request: str, ref_image: Path | None = None) -> str:
+    ref_block = ""
+    if ref_image is not None:
+        ref_block = (
+            f"Reference image attached at: {ref_image}\n"
+            "Inspect this image first using your file-reading tool and follow its visual "
+            "layout/details for the user's request.\n\n"
+        )
     return (
         "Read AGENT.md, plugins/registry.py, and plugins/inline.py first to follow repository conventions.\n\n"
+        f"{ref_block}"
         f"User request: {request}\n\n"
         "Instructions:\n"
         "- This bot uses Kurigram (Pyrogram 2.x fork), NOT Telethon.\n"
@@ -147,29 +184,44 @@ async def _cleanup_conversation(
 
 async def _safe_edit(message: Message, text: str) -> None:
     try:
-        await message.edit_text(text)
+        if message.media:
+            await message.edit_caption(_trim_output(text, 980))
+        else:
+            await message.edit_text(text)
     except Exception as exc:
         logger.warning("Failed to edit status message: %s", exc)
 
 
-async def _run_plugin_build(message: Message, request: str, agy_bin: str) -> None:
+async def _run_plugin_build(
+    message: Message,
+    request: str,
+    agy_bin: str,
+    ref_image: Path | None = None,
+    temp_dir: Path | None = None,
+) -> None:
     async with _BUILD_LOCK:
         before_files = set(PLUGINS_DIR.glob("*.py"))
         env = _build_env()
-        prompt = _build_prompt(request)
+        prompt = _build_prompt(request, ref_image=ref_image)
         conversation_id = ""
+
+        cmd = [
+            agy_bin,
+            "-p",
+            prompt,
+            "--output-format",
+            "json",
+            "--dangerously-skip-permissions",
+            "--disable-slash-commands",
+            "--print-timeout",
+            "5m",
+        ]
+        if temp_dir is not None:
+            cmd.extend(["--add-dir", str(temp_dir)])
 
         try:
             proc = await asyncio.create_subprocess_exec(
-                agy_bin,
-                "-p",
-                prompt,
-                "--output-format",
-                "json",
-                "--dangerously-skip-permissions",
-                "--disable-slash-commands",
-                "--print-timeout",
-                "5m",
+                *cmd,
                 cwd=str(BASE_DIR),
                 env=env,
                 stdin=asyncio.subprocess.DEVNULL,
@@ -268,45 +320,77 @@ async def _run_plugin_build(message: Message, request: str, agy_bin: str) -> Non
         finally:
             if conversation_id:
                 await _cleanup_conversation(agy_bin, conversation_id, env)
+            if temp_dir is not None:
+                shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 @command(
     name="plugin",
     pattern=r"^\.\s*plugin(?:\s+([\s\S]+))?$",
     usage=".plugin <description>",
-    description="Generate, verify, and deploy a plugin with Antigravity CLI.",
+    description="Generate, verify, and deploy a plugin with Antigravity CLI (supports reference images).",
 )
 async def plugin_handler(client: Client, message: Message) -> None:
     request = (message.matches[0].group(1) or "").strip() if message.matches else ""
     if not request:
-        await message.edit_text(
+        await _safe_edit(
+            message,
             "**Usage:** `.plugin <description>`\n"
-            "**Example:** `.plugin look up current weather for a city`"
+            "**Example:** `.plugin look up current weather for a city`\n"
+            "You can also attach or reply to a reference image!",
         )
         return
 
     if _BUILD_LOCK.locked():
-        await message.edit_text("⏳ A plugin build is already in progress. Please wait for it to finish.")
+        await _safe_edit(
+            message,
+            "⏳ A plugin build is already in progress. Please wait for it to finish.",
+        )
         return
 
     agy_bin = _find_agy()
     if not agy_bin:
-        await message.edit_text(
-            "❌ Could not find the `agy` CLI binary in `PATH` or `~/.local/bin/agy`."
+        await _safe_edit(
+            message,
+            "❌ Could not find the `agy` CLI binary in `PATH` or `~/.local/bin/agy`.",
         )
         return
 
-    await message.edit_text(
-        "\n".join(
-            [
-                "⚙️ **Building plugin...**",
-                f"> {request}",
-                "",
-                "Running Antigravity CLI in the background...",
-            ]
-        )
-    )
+    media_msg = None
+    if _has_image(message):
+        media_msg = message
+    elif _has_image(message.reply_to_message):
+        media_msg = message.reply_to_message
 
-    task = asyncio.create_task(_run_plugin_build(message, request, agy_bin))
+    ref_image: Path | None = None
+    temp_dir: Path | None = None
+    if media_msg is not None:
+        temp_dir = Path(tempfile.mkdtemp(prefix="eepy_plugin_ref_"))
+        ext = _image_ext(media_msg)
+        target = temp_dir / f"reference{ext}"
+        try:
+            downloaded = await client.download_media(media_msg, file_name=str(target))
+            if downloaded:
+                ref_image = Path(downloaded)
+            else:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                temp_dir = None
+        except Exception as exc:
+            logger.warning("Failed to download reference image: %s", exc)
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            temp_dir = None
+
+    status_lines = [
+        "⚙️ **Building plugin...**",
+        f"> {request}",
+    ]
+    if ref_image is not None:
+        status_lines.append("📎 Reference image attached")
+    status_lines.extend(["", "Running Antigravity CLI in the background..."])
+    await _safe_edit(message, "\n".join(status_lines))
+
+    task = asyncio.create_task(
+        _run_plugin_build(message, request, agy_bin, ref_image=ref_image, temp_dir=temp_dir)
+    )
     _ACTIVE_TASKS.add(task)
     task.add_done_callback(_ACTIVE_TASKS.discard)
